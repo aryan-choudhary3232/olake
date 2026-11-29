@@ -12,6 +12,20 @@ To ensure consistency, we follow a structured contribution process. All guidelin
   for what the suite asserts, how `constants/state-versions.json` drives it,
   and what a PR introducing a state version has to add
 
+## Building release images
+
+Every image build compiles the driver inside Docker: `make docker.<driver>.build` (local builds, the test suites) and the release workflow (`.github/workflows/build-and-release-driver.yml`), which builds each platform on a runner of that architecture so nothing runs under QEMU. To build a release image by hand:
+
+```bash
+make iceberg.jar
+docker buildx build --platform linux/amd64 \
+  --build-arg DRIVER_NAME=<driver> \
+  --build-arg DRIVER_VERSION=<version> \
+  --load -t olakego/source-<driver>:<version> .
+```
+
+`db2` uses cgo against IBM's x86-64 clidriver: build it for `linux/amd64` only.
+
 ---
 
 ## ❄️ Social Winter of Code (SWoC 2026) @OLake
@@ -38,7 +52,7 @@ Let’s hack, learn, and grow together this Hacktoberfest. Happy contributing & 
 
 For any questions, concerns, or queries:
 - Start a discussion on our [**Slack**](https://olake.io/slack/) channel.  
-- Check [GitHub Discussions](https://github.com/datazip-inc/olake/discussions) for ongoing conversations.  
+- Check [GitHub Discussions](https://github.com/datazip-inc/olake-go/discussions) for ongoing conversations.  
 - Don’t hesitate to open an issue if something is unclear.
 
 ---

@@ -17,13 +17,13 @@ parse_platforms_conf = $(shell awk -F' *= *' -v d=$(1) -v use_def=$(2) '/^[[:spa
 driver_platforms = $(or $(PLATFORMS),$(call parse_platforms_conf,$(1),1))
 local_driver_platforms = $(or $(PLATFORMS),$(call parse_platforms_conf,$(1)))
 
-# Queried by release-tool.sh; PLATFORMS env/arg forces the list.
+# Queried by the release workflow; PLATFORMS env/arg forces the list.
 print.platforms.%:
 	@echo $(call driver_platforms,$*)
 
-# Queried by release-tool.sh, so releases get the same per-driver flags as docker.<d>.build.
-print.docker-build-args.%:
-	@echo $(DOCKER_BUILD_ARGS.$*)
+# Queried by the Dockerfile: apt packages only this driver's image needs.
+print.runtime-packages.%:
+	@echo $(RUNTIME_PACKAGES.$*)
 
 .PHONY: gomod golangci.install trivy gofmt pre-commit
 
@@ -189,7 +189,9 @@ wait_ready = echo "Waiting for $(1) (up to $(or $(WAIT_RETRIES.$(1)),$(WAIT_RETR
 #                                      into every go command that compiles <d> (must
 #                                      be shell `export`s so the env survives SIP and
 #                                      reaches all commands of a pipeline)
-#   DOCKER_BUILD_ARGS.<d>              extra `docker build` flags for its image (docker.<d>.build, release-tool.sh)
+#   DOCKER_BUILD_ARGS.<d>              extra `docker build` flags for its image (docker.<d>.build)
+#   RUNTIME_PACKAGES.<d>               extra apt packages its image needs at runtime (db2: libxml2),
+#                                      so every other image stays without them
 #   NON_CDC_DRIVERS += <d>             opt out of the 2PC suites
 # plus driver-only targets. Recipes run from the repo root. Fragments are
 # included before the driver lists below are derived and before the templates
@@ -351,11 +353,19 @@ $(addsuffix .build,$(addprefix docker.,$(DRIVERS))): $(ICEBERG_JAR)
 # and GO_ENV.db2 turns it back on right after (it is appended to this same recipe line). Without
 # the explicit default, a db2 build -- or a cancelled one -- leaves CGO_ENABLED=1 in the caller's
 # shell and the next driver silently links against libc.
+#
+# GO_BUILD_FLAGS adds go build flags (image builds pass RELEASE_GO_BUILD_FLAGS) and GO_OUT writes
+# the binary somewhere other than drivers/<d>/olake (an absolute path; the image build uses it).
+GO_BUILD_FLAGS ?=
+GO_OUT ?=
+# Release binaries: no local paths baked in, no symbol table or DWARF (panics still print full
+# stack traces).
+RELEASE_GO_BUILD_FLAGS := -trimpath -ldflags="-s -w"
 define DEV_BUILD_template
 .PHONY: dev.$(1).build
 dev.$(1).build: prepare.$(1)
-	export CGO_ENABLED=0; $$(GO_ENV.$(1)) cd drivers/$(1) && go build -o olake main.go
-	@echo "Built drivers/$(1)/olake"
+	export CGO_ENABLED=0; $$(GO_ENV.$(1)) cd drivers/$(1) && go build $$(GO_BUILD_FLAGS) -o "$$(or $$(GO_OUT),olake)" main.go
+	@echo "Built $$(or $$(GO_OUT),drivers/$(1)/olake)"
 endef
 $(foreach d,$(DRIVERS),$(eval $(call DEV_BUILD_template,$(d))))
 
