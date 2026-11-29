@@ -12,6 +12,23 @@ To ensure consistency, we follow a structured contribution process. All guidelin
   for what the suite asserts, how `constants/state-versions.json` drives it,
   and what a PR introducing a state version has to add
 
+## Building release images
+
+Every image build compiles the driver on the host and the image only copies it in: `make docker.<driver>.build` (local builds, the test suites) and the release workflow (`.github/workflows/build-and-release-driver.yml`) both run `make dist.<driver>` first. To build a release image by hand:
+
+```bash
+# 1. The driver binaries for its platforms (drivers/platforms.conf, or PLATFORMS=...) and the Iceberg writer jar
+make iceberg.jar dist.<driver> PLATFORMS=linux/amd64
+
+# 2. The image, copying dist/<driver>/<os>/<arch>/
+docker buildx build --platform linux/amd64 \
+  --build-arg DRIVER_NAME=<driver> \
+  --build-arg DRIVER_VERSION=<version> \
+  --load -t olakego/source-<driver>:<version> .
+```
+
+`dist.<driver>` writes `dist/<driver>/<os>/<arch>/` with the `olake` binary, the driver's runtime files (`overlay/`) and its extra runtime packages (`runtime-packages`). Every driver cross-compiles except `db2`, which uses cgo: build it on a linux/amd64 host.
+
 ---
 
 ## ❄️ Social Winter of Code (SWoC 2026) @OLake
@@ -38,7 +55,7 @@ Let’s hack, learn, and grow together this Hacktoberfest. Happy contributing & 
 
 For any questions, concerns, or queries:
 - Start a discussion on our [**Slack**](https://olake.io/slack/) channel.  
-- Check [GitHub Discussions](https://github.com/datazip-inc/olake/discussions) for ongoing conversations.  
+- Check [GitHub Discussions](https://github.com/datazip-inc/olake-go/discussions) for ongoing conversations.  
 - Don’t hesitate to open an issue if something is unclear.
 
 ---

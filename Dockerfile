@@ -1,32 +1,11 @@
-ARG GO_BUILD=cross
-
-FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm AS go-cross
-FROM golang:1.26.10-bookworm AS go-target
-
-FROM go-cross AS makefiles
-WORKDIR /home/app
-COPY . .
-RUN mkdir /out && cp --parents Makefile $(find drivers -maxdepth 2 -name driver.mk) /out
-
-# Build Stage
-FROM go-${GO_BUILD} AS builder
-
-WORKDIR /home/app
-
+# CASE 2: the driver binary is always built outside Docker, by `make dist.<driver>` (the release
+# workflow, `make docker.<driver>.build`, the test suites); the image only copies it in.
+# overlay/ and runtime-packages are always there, empty for every driver but db2.
+FROM scratch AS binaries
 ARG DRIVER_NAME=olake
+ARG TARGETOS
 ARG TARGETARCH
-
-# prepare the driver
-# OVERLAY_DIR tells it to stage runtime files for this image instead of onto a host (copied onto / below).
-COPY --from=makefiles /out/ .
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    make prepare.${DRIVER_NAME} OVERLAY_DIR=/runtime-overlay
-
-COPY . .
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    GOARCH=${TARGETARCH} make dev.${DRIVER_NAME}.build OVERLAY_DIR=/runtime-overlay
+COPY dist/${DRIVER_NAME}/${TARGETOS}/${TARGETARCH}/ /dist/
 
 FROM eclipse-temurin:17-jre-noble AS runtime-base
 
@@ -43,15 +22,15 @@ FROM eclipse-temurin:17-jre-noble AS runtime-base
 # working. Ubuntu's ca-certificates-java, unlike Debian's, needs no perl.
 # update-ca-certificates must run here: the symlink dangles until it materializes
 # the keystore, and a dangling cacerts means the JVM trusts nothing at all.
+# iproute2 provides ss, which the Iceberg writer uses to find a stale JVM on its port.
+# Driver-only packages (db2's libxml2) are installed per image below, not here.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    libxml2 \
     ca-certificates \
     ca-certificates-java \
     libpam-modules \
     libcrypt1 \
     iproute2 \
-    lsof \
     && ln -sf /etc/ssl/certs/java/cacerts "$JAVA_HOME/lib/security/cacerts" \
     && update-ca-certificates -f \
     && rm -rf /var/lib/apt/lists/*
@@ -62,8 +41,18 @@ FROM runtime-base
 ARG DRIVER_VERSION=dev
 ARG DRIVER_NAME=olake
 
-# Copy the binary from the build stage (dev.<driver>.build writes it in-tree)
-COPY --from=builder /home/app/drivers/${DRIVER_NAME}/olake /home/olake
+# The driver's RUNTIME_PACKAGES (Makefile fragment), empty for every driver but db2. Bind-mounted
+# so the list leaves no layer, and first so a new binary does not redo the install.
+RUN --mount=type=bind,from=binaries,source=/dist/runtime-packages,target=/tmp/runtime-packages \
+    pkgs="$(cat /tmp/runtime-packages)" \
+    && if [ -n "$pkgs" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends $pkgs \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# The driver binary, prebuilt by `make dist.<driver>`
+COPY --from=binaries --chmod=0755 /dist/olake /home/olake
 
 # Sets the version of olake in ENV
 ENV DRIVER_VERSION=${DRIVER_VERSION}
@@ -73,13 +62,13 @@ ENV DRIVER_VERSION=${DRIVER_VERSION}
 COPY destination/iceberg/olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar /home/olake-iceberg-java-writer.jar
 
 # Copy driver and destination spec files
-COPY --from=builder /home/app/drivers/${DRIVER_NAME}/resources/spec.json /drivers/${DRIVER_NAME}/resources/spec.json
-COPY --from=builder /home/app/destination/iceberg/resources/spec.json /destination/iceberg/resources/spec.json
-COPY --from=builder /home/app/destination/parquet/resources/spec.json /destination/parquet/resources/spec.json
+COPY drivers/${DRIVER_NAME}/resources/spec.json /drivers/${DRIVER_NAME}/resources/spec.json
+COPY destination/iceberg/resources/spec.json /destination/iceberg/resources/spec.json
+COPY destination/parquet/resources/spec.json /destination/parquet/resources/spec.json
 
 # Driver-specific runtime files staged by `make prepare.<driver>`. Empty for every driver except
 # db2, which stages the IBM clidriver its cgo build links against.
-COPY --from=builder /runtime-overlay/ /
+COPY --from=binaries /dist/overlay/ /
 RUN ldconfig
 
 # Metadata labels
