@@ -1,0 +1,163 @@
+name: Demo - Go build inside or outside Docker
+
+# Runs only on this demo branch. No secrets, no registry login, no image push.
+on:
+  push:
+    branches: [demo/go-build-compare]
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  # Cold: nothing cached. Warm: caches from `seed`, then one source file changes.
+  # Every row is a fresh VM. Both modes build natively for their runner's own arch.
+  cold:
+    name: cold ${{ matrix.mode }} ${{ matrix.arch }} r${{ matrix.round }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+        arch: [amd64, arm64]
+        mode: [inside, outside]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Start clock
+        run: echo "T0=$(date +%s%3N)" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        if: matrix.mode == 'outside'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile on the runner
+        if: matrix.mode == 'outside'
+        run: |
+          echo "T1=$(date +%s%3N)" >> "$GITHUB_ENV"
+          ./build.sh out/app
+          echo "T2=$(date +%s%3N)" >> "$GITHUB_ENV"
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.mode }}
+          load: true
+          tags: demo:test
+          provenance: false
+
+      - name: Report
+        run: ./report.sh cold "${{ matrix.mode }}" "${{ matrix.arch }}" "${{ matrix.round }}"
+
+  # Fills the caches `warm` restores: Go's caches for outside, image layers for inside.
+  seed:
+    name: seed ${{ matrix.mode }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        mode: [inside, outside]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Set up Go
+        if: matrix.mode == 'outside'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile on the runner
+        if: matrix.mode == 'outside'
+        run: ./build.sh out/app
+      - name: Save Go caches
+        if: matrix.mode == 'outside'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: demo-go-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Build image and save its layers
+        if: matrix.mode == 'inside'
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: Dockerfile.inside
+          provenance: false
+          cache-to: type=gha,mode=max,scope=demo-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  warm:
+    name: warm ${{ matrix.mode }} ${{ matrix.arch }} r${{ matrix.round }}
+    needs: seed
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+        arch: [amd64, arm64]
+        mode: [inside, outside]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Change one source file
+        run: sed -i 's/"seed"/"changed"/' build_id.go && grep -q '"changed"' build_id.go
+
+      - name: Start clock
+        run: echo "T0=$(date +%s%3N)" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        if: matrix.mode == 'outside'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Restore Go caches
+        if: matrix.mode == 'outside'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: demo-go-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Compile on the runner
+        if: matrix.mode == 'outside'
+        run: |
+          echo "T1=$(date +%s%3N)" >> "$GITHUB_ENV"
+          ./build.sh out/app
+          echo "T2=$(date +%s%3N)" >> "$GITHUB_ENV"
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.mode }}
+          load: true
+          tags: demo:test
+          provenance: false
+          cache-from: ${{ matrix.mode == 'inside' && format('type=gha,scope=demo-{0}-{1}-{2}', matrix.arch, github.run_id, github.run_attempt) || '' }}
+
+      - name: Report
+        run: ./report.sh warm "${{ matrix.mode }}" "${{ matrix.arch }}" "${{ matrix.round }}"

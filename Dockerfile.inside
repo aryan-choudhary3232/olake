@@ -1,0 +1,12 @@
+# INSIDE: Go compiles in this image build. Dependencies get their own layer, so a source change
+# does not download them again when the layer cache is available.
+FROM golang:1.26.11-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN ./build.sh /out/app
+
+FROM alpine:3.22
+COPY --from=build --chmod=0755 /out/app /app
+ENTRYPOINT ["/app"]
