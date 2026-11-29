@@ -30,8 +30,8 @@ env:
 
 jobs:
   # Validates the driver and version and builds the Iceberg writer jar. No Docker Hub credentials
-  # here: the build runs third-party code (Maven plugins). The Go binaries are compiled inside
-  # Docker by each push job, where commands cannot read the runner's secrets.
+  # here: the build runs third-party code (Maven plugins). Each push job compiles its own
+  # platform's Go binary on its runner. `go build` never runs the code of the modules it builds.
   build:
     name: Build ${{ inputs.driver }} jar
     runs-on: ubuntu-latest
@@ -123,8 +123,8 @@ jobs:
           overwrite: true
 
   # Builds one image per platform, each on a runner of that arch, so nothing runs under QEMU: Go
-  # compiles inside Docker (as in `make docker.<driver>.build`) natively. Smoke tests the image,
-  # then pushes it by digest; `merge` tags them.
+  # compiles on the runner (as in `make docker.<driver>.build`) natively, and the image copies the
+  # binary in. Smoke tests the image, then pushes it by digest; `merge` tags them.
   push:
     name: Push ${{ inputs.driver }} image (${{ matrix.platform }})
     needs: build
@@ -155,9 +155,19 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # context: . builds the checkout plus the downloaded jar; the action's default (the Git
-      # context) would fetch the repo again and miss it. On a native runner go-cross and go-target
-      # are the same platform, so db2 needs no GO_BUILD=target here.
+      # Case 2's only extra steps: the image build below copies dist/ instead of compiling.
+      # No Go cache, as in Case 1: a release build should not restore state other workflows saved.
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build binary
+        run: make "dist.$DRIVER" PLATFORMS="$PLATFORM"
+
+      # context: . builds the checkout plus the downloaded jar and dist/; the action's default (the
+      # Git context) would fetch the repo again and miss them.
       - name: Build image
         uses: docker/build-push-action@v7
         with:

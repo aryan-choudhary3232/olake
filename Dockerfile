@@ -1,37 +1,11 @@
-ARG GO_BUILD=cross
-# CASE 1: the driver binary is always compiled inside this build (release workflow,
-# `make docker.<driver>.build`, the test suites).
-
-FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm AS go-cross
-FROM golang:1.26.11-bookworm AS go-target
-
-FROM go-cross AS makefiles
-WORKDIR /home/app
-COPY . .
-RUN mkdir /out && cp --parents Makefile $(find drivers -maxdepth 2 -name driver.mk) /out
-
-# Build Stage. Leaves /dist/olake, /dist/overlay/ and /dist/runtime-packages.
-FROM go-${GO_BUILD} AS binaries
-
-WORKDIR /home/app
-
+# CASE 2: the driver binary is always built outside Docker, by `make dist.<driver>` (the release
+# workflow, `make docker.<driver>.build`, the test suites); the image only copies it in.
+# overlay/ and runtime-packages are always there, empty for every driver but db2.
+FROM scratch AS binaries
 ARG DRIVER_NAME=olake
+ARG TARGETOS
 ARG TARGETARCH
-
-# prepare the driver
-# OVERLAY_DIR tells it to stage runtime files for this image instead of onto a host (copied onto / below).
-COPY --from=makefiles /out/ .
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    make prepare.${DRIVER_NAME} OVERLAY_DIR=/dist/overlay \
-    && make -s print.runtime-packages.${DRIVER_NAME} > /dist/runtime-packages
-
-COPY . .
-# GO_BUILD_FLAGS is single-quoted, so make (not the shell) expands it: the Makefile owns the flags.
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.cache/go-build \
-    GOARCH=${TARGETARCH} make dev.${DRIVER_NAME}.build OVERLAY_DIR=/dist/overlay \
-    GO_OUT=/dist/olake GO_BUILD_FLAGS='$(RELEASE_GO_BUILD_FLAGS)'
+COPY dist/${DRIVER_NAME}/${TARGETOS}/${TARGETARCH}/ /dist/
 
 FROM eclipse-temurin:17-jre-noble AS runtime-base
 
@@ -77,7 +51,7 @@ RUN --mount=type=bind,from=binaries,source=/dist/runtime-packages,target=/tmp/ru
         && rm -rf /var/lib/apt/lists/*; \
     fi
 
-# The driver binary, from the build stage
+# The driver binary, prebuilt by `make dist.<driver>`
 COPY --from=binaries --chmod=0755 /dist/olake /home/olake
 
 # Sets the version of olake in ENV

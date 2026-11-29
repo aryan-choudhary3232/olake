@@ -14,17 +14,20 @@ To ensure consistency, we follow a structured contribution process. All guidelin
 
 ## Building release images
 
-Every image build compiles the driver inside Docker: `make docker.<driver>.build` (local builds, the test suites) and the release workflow (`.github/workflows/build-and-release-driver.yml`), which builds each platform on a runner of that architecture so nothing runs under QEMU. To build a release image by hand:
+Every image build compiles the driver on the host and the image only copies it in: `make docker.<driver>.build` (local builds, the test suites) and the release workflow (`.github/workflows/build-and-release-driver.yml`) both run `make dist.<driver>` first. To build a release image by hand:
 
 ```bash
-make iceberg.jar
+# 1. The driver binaries for its platforms (drivers/platforms.conf, or PLATFORMS=...) and the Iceberg writer jar
+make iceberg.jar dist.<driver> PLATFORMS=linux/amd64
+
+# 2. The image, copying dist/<driver>/<os>/<arch>/
 docker buildx build --platform linux/amd64 \
   --build-arg DRIVER_NAME=<driver> \
   --build-arg DRIVER_VERSION=<version> \
   --load -t olakego/source-<driver>:<version> .
 ```
 
-`db2` uses cgo against IBM's x86-64 clidriver: build it for `linux/amd64` only.
+`dist.<driver>` writes `dist/<driver>/<os>/<arch>/` with the `olake` binary, the driver's runtime files (`overlay/`) and its extra runtime packages (`runtime-packages`). Every driver cross-compiles except `db2`, which uses cgo: build it on a linux/amd64 host.
 
 ---
 
