@@ -29,13 +29,11 @@ env:
   VERSION: ${{ inputs.version || github.event.inputs.version || 'v0.0.0.dev' }}
 
 jobs:
-  # Builds the driver binaries for every platform (`make dist.<driver>`) and the Iceberg writer
-  # jar on the runner. No Docker Hub credentials here: the build runs third-party code (Go
-  # modules, Maven plugins).
-  build:
-    name: Build ${{ inputs.driver }} binaries
+  # Validates the driver and version, and resolves the platforms the other jobs run for.
+  plan:
+    name: Plan ${{ inputs.driver }} release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       platforms: ${{ steps.plan.outputs.platforms }}
@@ -47,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The push jobs check out this exact commit, so the image always matches the binaries.
+      # Every later job checks out this exact commit, so the image always matches the binaries.
       - name: Record commit
         id: ref
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -103,53 +101,110 @@ jobs:
           echo "latest-tag=$latest_tag" >> "$GITHUB_OUTPUT"
           echo "Releasing $DRIVER $VERSION for $platforms as $version_tag, $latest_tag"
 
+  # The jar is the same for every platform, so it is built once, alongside the binaries. No Docker
+  # Hub credentials here or in `binaries`: both run third-party code (Maven plugins, Go modules).
+  jar:
+    name: Build ${{ inputs.driver }} jar
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
           java-version: "17"
           distribution: "temurin"
 
-      - name: Build binaries and the Iceberg writer jar
-        run: make -j2 --output-sync=target iceberg.jar "dist.$DRIVER"
+      - name: Build the Iceberg writer jar
+        run: make iceberg.jar
 
-      # A tarball keeps the exec bits and the clidriver's symlinks, which an artifact drops.
-      - name: Package build output
-        run: |
-          tar -cf "$RUNNER_TEMP/release.tar" "dist/$DRIVER" \
-            destination/iceberg/olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar
-
-      - name: Upload build output
+      - name: Upload the Iceberg writer jar
         uses: actions/upload-artifact@v7
         with:
-          name: release-${{ env.DRIVER }}
-          path: ${{ runner.temp }}/release.tar
+          name: release-jar-${{ env.DRIVER }}
+          path: destination/iceberg/olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar
           if-no-files-found: error
           retention-days: 1
           # A re-run of this job uploads under the same name.
+          overwrite: true
+
+  # Builds each platform's binary on a runner of its own, in parallel. All are amd64: Go
+  # cross-compiles, and db2 (cgo) is amd64 only. The Ubuntu version is pinned to the image's, so
+  # db2 never links against a newer glibc than the image has.
+  binaries:
+    name: Build ${{ inputs.driver }} binary (${{ matrix.platform }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build binary
+        run: make "dist.$DRIVER" PLATFORMS="$PLATFORM"
+
+      # A tarball keeps the exec bits and the clidriver's symlinks, which an artifact drops.
+      - name: Package binary
+        run: tar -cf "$RUNNER_TEMP/release.tar" "dist/$DRIVER"
+
+      # One artifact per platform: matrix jobs cannot share a name, and a name cannot contain "/".
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist-${{ env.DRIVER }}-${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
+          path: ${{ runner.temp }}/release.tar
+          if-no-files-found: error
+          retention-days: 1
           overwrite: true
 
   # Packages the prebuilt files into one image per platform, each on a runner of that arch, so
   # nothing runs under QEMU. Smoke tests the image, then pushes it by digest; `merge` tags them.
   push:
     name: Push ${{ inputs.driver }} image (${{ matrix.platform }})
-    needs: build
+    needs: [plan, jar, binaries]
     environment: Publish Driver
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     strategy:
       matrix:
-        platform: ${{ fromJSON(needs.build.outputs.platforms) }}
+        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
     env:
       IMAGE: ${{ secrets.DOCKER_REPO || 'olakego' }}/source-${{ inputs.driver || github.event.inputs.driver || 'mongodb' }}
       PLATFORM: ${{ matrix.platform }}
       # Keeps the build summary but not its .dockerbuild record artifact (two per job otherwise).
       DOCKER_BUILD_RECORD_UPLOAD: false
     steps:
-      # The image build only reads these from the repo; the rest comes from the build job.
+      # The image build only reads these from the repo; the rest comes from `jar` and `binaries`.
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.build.outputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
           sparse-checkout: |
             /Dockerfile
@@ -158,13 +213,19 @@ jobs:
             /destination/*/resources/spec.json
           sparse-checkout-cone-mode: false
 
-      - name: Download build output
+      - name: Download the Iceberg writer jar
         uses: actions/download-artifact@v8
         with:
-          name: release-${{ env.DRIVER }}
+          name: release-jar-${{ env.DRIVER }}
+          path: destination/iceberg/olake-iceberg-java-writer/target
+
+      - name: Download this platform's binary
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dist-${{ env.DRIVER }}-${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}
           path: ${{ runner.temp }}
 
-      - name: Unpack build output
+      - name: Unpack binary
         run: tar -xf "$RUNNER_TEMP/release.tar"
 
       - name: Set up Docker Buildx
@@ -236,15 +297,15 @@ jobs:
   # Publishes one multi-arch tag pair over the per-platform images.
   merge:
     name: Publish ${{ inputs.driver }} image
-    needs: [build, push]
+    needs: [plan, push]
     environment: Publish Driver
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       IMAGE: ${{ secrets.DOCKER_REPO || 'olakego' }}/source-${{ inputs.driver || github.event.inputs.driver || 'mongodb' }}
-      VERSION_TAG: ${{ needs.build.outputs.version-tag }}
-      LATEST_TAG: ${{ needs.build.outputs.latest-tag }}
-      PLATFORMS: ${{ needs.build.outputs.platforms }}
+      VERSION_TAG: ${{ needs.plan.outputs.version-tag }}
+      LATEST_TAG: ${{ needs.plan.outputs.latest-tag }}
+      PLATFORMS: ${{ needs.plan.outputs.platforms }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@v8
